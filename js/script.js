@@ -130,6 +130,7 @@ if (formDaftar) {
 
     fetch(SCRIPT_URL, {
       method: 'POST',
+      mode: 'no-cors',
       body: formData
     })
       .then(() => {
@@ -810,7 +811,7 @@ if (formMinat) {
     btnMinat.disabled = true;
     btnMinat.textContent = 'Mengirim...';
 
-    fetch(SCRIPT_URL, { method: 'POST', body: formData })
+    fetch(SCRIPT_URL, { method: 'POST', mode: 'no-cors', body: formData })
       .then(() => {
         showMinatStatus('success', 'Terima kasih! Admin kami akan segera menghubungi Anda via WhatsApp.');
         formMinat.reset();
