@@ -101,7 +101,7 @@ if (statsSection) statsObserver.observe(statsSection);
    URL Web App Google Apps Script milik Anda sendiri.
    Panduan lengkap cara membuatnya ada di file README.md
 */
-const SCRIPT_URL = "https://script.google.com/macros/s/AKfycby6-fOzaO9AIOMc0EaqQs7MNfMUxcl77p-9VNV2oBcEn4oRuHN9EYaxgQLoJiwzCPs/exec";
+const SCRIPT_URL = "https://script.google.com/macros/s/AKfycby3QisCoCLjXRYmEKIcqIqPrpVDmptVA73-Y0N-FW-dee7AftB31GnIHeAWQKysquSL/exec";
 
 const formDaftar = document.getElementById('formDaftar');
 const formStatus = document.getElementById('formStatus');
