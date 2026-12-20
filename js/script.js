@@ -108,12 +108,21 @@ const formStatus = document.getElementById('formStatus');
 const btnSubmit = document.getElementById('btnSubmit');
 
 if (formDaftar) {
+  // Batas tanggal lahir yang masuk akal (cegah salah ketik tahun, mis. 2030 atau 1900)
+  const dobInput = formDaftar.elements.tanggal_lahir;
+  if (dobInput) {
+    const t = new Date();
+    dobInput.max = `${t.getFullYear()}-${String(t.getMonth() + 1).padStart(2, '0')}-${String(t.getDate()).padStart(2, '0')}`;
+    dobInput.min = '2000-01-01';
+  }
   formDaftar.addEventListener('submit', function (e) {
     e.preventDefault();
 
     // Honeypot sederhana untuk bot dan jeda antarpengiriman dari perangkat yang sama.
     if (formDaftar.elements.website && formDaftar.elements.website.value) return;
-    const lastSubmit = Number(localStorage.getItem('ppdb_last_submit') || 0);
+    if (getRegistrationState() !== 'open') { applyFormAvailability(); return; }
+    let lastSubmit = 0;
+    try { lastSubmit = Number(localStorage.getItem('ppdb_last_submit') || 0); } catch (err) { /* abaikan */ }
     if (Date.now() - lastSubmit < 60000) {
       showStatus('error', 'Mohon tunggu satu menit sebelum mengirim formulir kembali.');
       return;
@@ -128,24 +137,29 @@ if (formDaftar) {
     btnSubmit.disabled = true;
     btnSubmit.textContent = 'Mengirim...';
 
-    fetch(SCRIPT_URL, {
-      method: 'POST',
-      mode: 'no-cors',
-      body: formData
-    })
-      .then(() => {
-        // Google Apps Script Web App tidak selalu mengizinkan pembacaan
-        // response (CORS), jadi kita anggap sukses jika tidak ada error jaringan.
-        showStatus('success', 'Alhamdulillah, pendaftaran terkirim! Admin kami akan menghubungi Anda via WhatsApp.');
-        localStorage.setItem('ppdb_last_submit', String(Date.now()));
-        formDaftar.reset();
+    fetch(SCRIPT_URL, { method: 'POST', body: formData })
+      .then(res => res.json())
+      .then(data => {
+        if (data.result === 'success') {
+          showStatus('success', 'Alhamdulillah, pendaftaran terkirim! Admin kami akan menghubungi Anda via WhatsApp.');
+          try { localStorage.setItem('ppdb_last_submit', String(Date.now())); } catch (err) { /* abaikan */ }
+          KUOTA_ONLINE += 1;
+          formDaftar.reset();
+          renderKuota();
+        } else if (data.result === 'duplicate') {
+          showStatus('error', 'Nomor WhatsApp ini sudah terdaftar. Jika Anda belum merasa mendaftar, silakan hubungi admin via WhatsApp.');
+        } else if (data.result === 'invalid') {
+          showStatus('error', 'Data belum lengkap. Mohon periksa kembali nama, nama wali, dan nomor WhatsApp.');
+        } else {
+          throw new Error('gagal');
+        }
       })
       .catch(() => {
         showStatus('error', 'Maaf, terjadi kendala saat mengirim data. Coba lagi atau hubungi admin via WhatsApp.');
       })
       .finally(() => {
-        btnSubmit.disabled = false;
         btnSubmit.textContent = 'Kirim Pendaftaran';
+        applyFormAvailability();
       });
   });
 }
@@ -315,8 +329,12 @@ const SHEET_ID = "1v2jMro90-PH40YLaDAklNztoQG2tGO8xueuzba2V2X4";
 async function fetchSheet(sheetName, columnKeys) {
   const url = `https://docs.google.com/spreadsheets/d/${SHEET_ID}/gviz/tq?tqx=out:json&sheet=${encodeURIComponent(sheetName)}`;
   const res = await fetch(url);
+  if (!res.ok) throw new Error('Sheet tidak bisa dimuat');
   const text = await res.text();
-  const json = JSON.parse(text.substring(47, text.length - 2));
+  // Ambil JSON di dalam setResponse(...) tanpa bergantung pada jumlah karakter awalan
+  const match = text.match(/setResponse\(([\s\S]*)\);?\s*$/);
+  const json = JSON.parse(match ? match[1] : text.substring(47, text.length - 2));
+  if (json.status === 'error' || !json.table) throw new Error('Sheet tidak valid');
   const rows = json.table.rows || [];
 
   // Kita tentukan sendiri nama kolom berdasarkan URUTAN (bukan berharap Google
@@ -327,14 +345,14 @@ async function fetchSheet(sheetName, columnKeys) {
   // sudah berupa data -- kalau cocok persis dengan nama kolom, baris itu dilewati.
   let startIndex = 0;
   if (rows.length && columnKeys) {
-    const firstRowValues = (rows[0].c || []).map(c => (c ? String(c.v).trim() : ''));
+    const firstRowValues = (rows[0].c || []).map(c => (c && c.v != null ? String(c.v).trim() : ''));
     const looksLikeHeader = columnKeys.every((key, i) => firstRowValues[i] === key);
     if (looksLikeHeader) startIndex = 1;
   }
 
   return rows.slice(startIndex).map(r => {
     const obj = {};
-    keys.forEach((k, i) => { obj[k] = r.c[i] ? r.c[i].v : ''; });
+    keys.forEach((k, i) => { obj[k] = (r.c && r.c[i] && r.c[i].v != null) ? r.c[i].v : ''; });
     return obj;
   });
 }
@@ -476,19 +494,83 @@ renderCountdown();
    ============================================
    Sama seperti di atas — datanya dari tab "Pengaturan" di Sheet.
 */
-let KUOTA_TERISI = 0;
-let KUOTA_TOTAL = 25;
+let KUOTA_TERISI = 0;   // diisi admin di tab "Kuota": yang sudah terisi DI LUAR formulir (mis. lewat WhatsApp/langsung)
+let KUOTA_TOTAL = 25;   // total kursi
+let KUOTA_ONLINE = 0;   // dihitung OTOMATIS dari jumlah pendaftar di formulir website
+
+function kuotaTerisi() { return KUOTA_TERISI + KUOTA_ONLINE; }
+function isKuotaPenuh() { return KUOTA_TOTAL > 0 && kuotaTerisi() >= KUOTA_TOTAL; }
+
+// 'open' = formulir bisa dipakai, 'full' = kuota penuh, 'closed' = di luar jadwal tahap pendaftaran
+function getRegistrationState() {
+  const now = new Date();
+  const inT1 = now >= new Date(TAHAP1_MULAI + 'T00:00:00') && now <= new Date(TAHAP1_SELESAI + 'T23:59:59');
+  const inT2 = now >= new Date(TAHAP2_MULAI + 'T00:00:00') && now <= new Date(TAHAP2_SELESAI + 'T23:59:59');
+  if (!inT1 && !inT2) return 'closed';
+  if (isKuotaPenuh()) return 'full';
+  return 'open';
+}
+
+function applyFormAvailability() {
+  if (!formDaftar || !btnSubmit) return;
+  const state = getRegistrationState();
+  btnSubmit.disabled = state !== 'open';
+  const notice = {
+    full: "Mohon maaf, kuota santriwati baru sudah penuh. Silakan hubungi admin via WhatsApp untuk daftar tunggu.",
+    closed: "Pendaftaran sedang ditutup. Silakan lihat jadwal tahap pendaftaran atau hubungi admin via WhatsApp."
+  }[state];
+  if (formStatus && notice && !formStatus.classList.contains('success')) {
+    formStatus.textContent = notice;
+    formStatus.className = 'form-status show error';
+    formStatus.dataset.availability = 'true';
+  } else if (formStatus && formStatus.dataset.availability) {
+    // Hapus pesan ketersediaan lama saat formulir kembali dibuka
+    formStatus.textContent = '';
+    formStatus.className = 'form-status';
+    delete formStatus.dataset.availability;
+  }
+}
 
 function renderKuota() {
   const bar = document.getElementById('kuotaBar');
   const label = document.getElementById('kuotaLabel');
-  if (!bar || !label) return;
+  document.querySelectorAll('[data-kuota-total]').forEach(el => { el.textContent = KUOTA_TOTAL; });
 
-  const percent = Math.min(100, Math.round((KUOTA_TERISI / KUOTA_TOTAL) * 100));
-  bar.style.width = percent + '%';
-  label.textContent = `${KUOTA_TERISI} dari ${KUOTA_TOTAL} kuota santriwati baru sudah terisi`;
+  if (bar && label) {
+    if (!(KUOTA_TOTAL > 0)) {
+      label.textContent = '';
+      bar.style.width = '0%';
+    } else {
+      const terisi = Math.min(kuotaTerisi(), KUOTA_TOTAL);
+      bar.style.width = Math.min(100, Math.round((terisi / KUOTA_TOTAL) * 100)) + '%';
+      label.textContent = isKuotaPenuh()
+        ? `Kuota ${KUOTA_TOTAL} santriwati sudah penuh`
+        : `${terisi} dari ${KUOTA_TOTAL} kuota santriwati baru sudah terisi`;
+    }
+  }
+  applyFormAvailability();
 }
 renderKuota();
+
+// Hitung pendaftar formulir secara otomatis dari backend (Apps Script, doGet)
+async function loadKuotaOnline() {
+  if (!document.getElementById('kuotaLabel') && !formDaftar) return;
+  try {
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), 8000);
+    const res = await fetch(SCRIPT_URL, { signal: ctrl.signal });
+    clearTimeout(timer);
+    const data = await res.json();
+    const n = Number(data.terdaftar);
+    if (Number.isFinite(n) && n >= 0) {
+      KUOTA_ONLINE = n;
+      renderKuota();
+    }
+  } catch (err) {
+    // Gagal memuat -> tampilkan hanya angka dari tab "Kuota"
+  }
+}
+loadKuotaOnline();
 
 
 /* ============================================
@@ -678,6 +760,7 @@ async function loadPengaturanFromSheet() {
     });
 
     renderCountdown();
+    applyFormAvailability();
   } catch (err) {
     // Tab "Pengaturan" belum ada / gagal dimuat -> pakai nilai cadangan
   }
@@ -709,18 +792,12 @@ async function loadKuotaFromSheet() {
     data.forEach(row => {
       const key = (row.Key || '').toString().trim();
       const value = row.Value;
-      if (key === 'KUOTA_TERISI' && value !== '') {
-        KUOTA_TERISI = Number(value);
-      }
-      if (key === 'KUOTA_TOTAL' && value !== '') {
-        KUOTA_TOTAL = Number(value);
-      }
-      if (key === 'DONASI_TERKUMPUL' && value !== '') {
-        DONASI_TERKUMPUL = Number(value);
-      }
-      if (key === 'DONASI_TARGET' && value !== '') {
-        DONASI_TARGET = Number(value);
-      }
+      const num = Number(value);
+      if (value === '' || value === null || !Number.isFinite(num) || num < 0) return;
+      if (key === 'KUOTA_TERISI') KUOTA_TERISI = num;
+      if (key === 'KUOTA_TOTAL' && num > 0) KUOTA_TOTAL = num;
+      if (key === 'DONASI_TERKUMPUL') DONASI_TERKUMPUL = num;
+      if (key === 'DONASI_TARGET') DONASI_TARGET = num;
     });
 
     renderKuota();
@@ -811,8 +888,10 @@ if (formMinat) {
     btnMinat.disabled = true;
     btnMinat.textContent = 'Mengirim...';
 
-    fetch(SCRIPT_URL, { method: 'POST', mode: 'no-cors', body: formData })
-      .then(() => {
+    fetch(SCRIPT_URL, { method: 'POST', body: formData })
+      .then(res => res.json())
+      .then(data => {
+        if (data.result !== 'success') throw new Error('gagal');
         showMinatStatus('success', 'Terima kasih! Admin kami akan segera menghubungi Anda via WhatsApp.');
         formMinat.reset();
       })
